@@ -1,4 +1,5 @@
 import os
+import time
 from pathlib import Path
 
 import requests
@@ -36,16 +37,29 @@ def _credentials():
     return token, chat_ids
 
 
-def _for_each_chat(chat_ids, send):
+def _retryable(e: requests.RequestException) -> bool:
+    """Network errors, 429 and 5xx are worth retrying; other 4xx are not."""
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        return e.response.status_code == 429 or e.response.status_code >= 500
+    return True
+
+
+def _for_each_chat(chat_ids, send, attempts: int = 4):
     """Run send(chat_id) for every chat; one bad chat must not block the rest.
 
-    Raises after the loop if any chat failed."""
+    Transient failures (e.g. 'Connection reset by peer' from Telegram) are
+    retried with backoff. Raises after the loop if any chat still failed."""
     failed = []
     for chat_id in chat_ids:
-        try:
-            send(chat_id)
-        except requests.RequestException as e:
-            failed.append(f"{chat_id}: {e}")
+        for attempt in range(1, attempts + 1):
+            try:
+                send(chat_id)
+                break
+            except requests.RequestException as e:
+                if attempt == attempts or not _retryable(e):
+                    failed.append(f"{chat_id}: {e}")
+                    break
+                time.sleep(2 ** attempt)
     if failed:
         raise RuntimeError("Telegram send failed for " + "; ".join(failed))
 

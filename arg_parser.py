@@ -1,5 +1,4 @@
 import argparse
-from fast_flights import Airport
 from datetime import datetime
 
 def valid_date(date_str):
@@ -13,8 +12,8 @@ def valid_date(date_str):
 def parse_args():
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--start", type=Airport, required=True)
-    parser.add_argument("--end", type=Airport, required=True)
+    parser.add_argument("--start", type=str.upper, required=True)
+    parser.add_argument("--end", type=str.upper, required=True)
     parser.add_argument("--date", type=valid_date, required=True)
     parser.add_argument("--debug", action="store_true")
 
@@ -26,4 +25,4 @@ def parse_args():
         print(args.end.value)
         print(args.date.strftime("%Y-%m-%d"))
 
-    return args.start.value, args.end.value, args.date.strftime("%Y-%m-%d"), args.debug
+    return args.start, args.end, args.date.strftime("%Y-%m-%d"), args.debug

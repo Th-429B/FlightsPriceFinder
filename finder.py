@@ -1,12 +1,41 @@
 import re
+from dataclasses import dataclass
+from datetime import datetime
 
-from fast_flights import FlightData, Passengers, Result
-from fast_flights.core import get_flights_from_filter
-from fast_flights.filter import TFSData
+from fast_flights import FlightQuery, Passengers, create_query, get_flights
 
-# fast_flights' get_flights() never forwards a currency, so Google quotes in
-# the runner's local currency (USD on GitHub Actions). Ask for SGD explicitly.
+# Quote prices in SGD regardless of the runner's location (GitHub Actions
+# would otherwise default to USD).
 CURRENCY = "SGD"
+
+
+@dataclass
+class Flight:
+    """Flat view of one fast_flights result, shaped for main.py's formatting."""
+
+    name: str
+    departure: str
+    arrival: str
+    arrival_time_ahead: str
+    price: str  # e.g. 'SGD 811'
+
+
+def _clock(t: tuple[int, int]) -> str:
+    return datetime(2000, 1, 1, t[0], t[1]).strftime("%I:%M %p").lstrip("0")
+
+
+def _to_flight(result) -> Flight:
+    first, last = result.flights[0], result.flights[-1]
+    days_ahead = (
+        datetime(*last.arrival.date) - datetime(*first.departure.date)
+    ).days
+    return Flight(
+        name=", ".join(result.airlines),
+        departure=_clock(first.departure.time),
+        arrival=_clock(last.arrival.time),
+        arrival_time_ahead=f"+{days_ahead}" if days_ahead > 0 else "",
+        price=f"{CURRENCY} {result.price}",
+    )
 
 
 def _price_value(flight) -> float:
@@ -15,83 +44,42 @@ def _price_value(flight) -> float:
     return float(match.group().replace(",", "")) if match else float("inf")
 
 
-def find_one_way(start: str, end: str, date: str, max_stops: int = 0):
-    """Cheapest one-way flight for a single date, or None.
-
-    Retries degraded scrapes (see find_round_trip).
-    """
-    best = None
-    for _ in range(3):
-        _, flights = find_flights(start, end, date, max_stops=max_stops, top_n=1)
-        best = flights[0] if flights else best
-        if best is not None and best.name:
-            break
-    return best
-
-
-def find_round_trip(start: str, end: str, depart_date: str, return_date: str, max_stops: int = 0):
-    """Search round-trip flights for one specific depart/return date pair.
-
-    Returns the cheapest flight option (price is the round-trip total),
-    or None if the search returned nothing.
-    """
-    # Google intermittently (~1 in 5 fetches) serves a page variant where
-    # only prices are parseable, leaving name/timing blank. Retry a few
-    # times for a complete result; a degraded one is kept as last resort.
-    best = None
-    for _ in range(3):
-        best = _search_round_trip(start, end, depart_date, return_date, max_stops)
-        if best is not None and best.name:
-            break
-    return best
-
-
-def _search_round_trip(start, end, depart_date, return_date, max_stops):
-    result: Result = get_flights(
-        flight_data=[
-            FlightData(date=depart_date, from_airport=start, to_airport=end, max_stops=max_stops),
-            FlightData(date=return_date, from_airport=end, to_airport=start, max_stops=max_stops),
-        ],
-        trip="round-trip",
-        seat="economy",
-        passengers=Passengers(adults=1),
-        fetch_mode="local",
-    )
-
-    priced = [f for f in result.flights if _price_value(f) != float("inf")]
-    return min(priced, key=_price_value, default=None)
-
-
 def find_flights(start: str, end: str, date: str, max_stops: int = 0, top_n: int = 5):
     """Search one-way flights from start to end on date (YYYY-MM-DD).
 
-    Returns (price_status, flights) where flights is the top_n cheapest results.
+    Returns the top_n cheapest results as Flight objects.
     """
-    result: Result = get_flights_from_filter(
-        TFSData.from_interface(
-            flight_data=[
-                FlightData(date=date, from_airport=start, to_airport=end, max_stops=max_stops)
-            ],
-            trip="one-way",
-            passengers=Passengers(adults=1),
-            seat="economy",
-            max_stops=None,
-        ),
+    query = create_query(
+        flights=[
+            FlightQuery(date=date, from_airport=start, to_airport=end, max_stops=max_stops)
+        ],
+        trip="one-way",
+        passengers=Passengers(adults=1),
+        seat="economy",
         currency=CURRENCY,
-        mode="local",
+        language="en",
     )
+    flights = [_to_flight(r) for r in get_flights(query) if r.flights]
+    flights = [f for f in flights if _price_value(f) != float("inf")]
+    return sorted(flights, key=_price_value)[:top_n]
 
-    # The scrape often returns the same flight twice (once per page section).
-    seen = set()
-    unique = []
-    for f in result.flights:
-        key = (f.name, f.departure, f.price)
-        if key not in seen:
-            seen.add(key)
-            unique.append(f)
 
-    cheapest = sorted(unique, key=_price_value)
-    return result.current_price, cheapest[:top_n]
+def find_one_way(start: str, end: str, date: str, max_stops: int = 0):
+    """Cheapest one-way flight for a single date, or None.
+
+    Google occasionally returns an empty or failed response; retry before
+    giving up (an exception on the last attempt propagates to the caller).
+    """
+    for attempt in range(3):
+        try:
+            flights = find_flights(start, end, date, max_stops=max_stops, top_n=1)
+        except Exception:
+            if attempt == 2:
+                raise
+            continue
+        if flights:
+            return flights[0]
+    return None
 
 
 if __name__ == "__main__":
@@ -99,6 +87,4 @@ if __name__ == "__main__":
     import json_convertor
 
     start, end, date, debug = arg_parser.parse_args()
-    price_status, flights = find_flights(start, end, date)
-    print(price_status)
-    print(json_convertor.json_prettier(flights))
+    print(json_convertor.json_prettier(find_flights(start, end, date)))
