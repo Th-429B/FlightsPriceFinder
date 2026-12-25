@@ -1,8 +1,13 @@
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from fast_flights import FlightQuery, Passengers, create_query, get_flights
+from fast_flights import FlightQuery, Passengers, create_query
+from fast_flights.fetcher import fetch_flights_html
+from fast_flights.parser import parse
+
+log = logging.getLogger(__name__)
 
 # Quote prices in SGD regardless of the runner's location (GitHub Actions
 # would otherwise default to USD).
@@ -44,6 +49,23 @@ def _price_value(flight) -> float:
     return float(match.group().replace(",", "")) if match else float("inf")
 
 
+def _log_bad_page(html: str) -> None:
+    """Describe an unparseable Google response so CI logs show what we got."""
+    title = re.search(r"<title>(.*?)</title>", html, re.S)
+    lowered = html.lower()
+    log.error(
+        "Unparseable Google response: %d bytes, title=%r, has_ds1=%s, consent=%s, "
+        "unusual_traffic=%s, captcha=%s, head=%r",
+        len(html),
+        title.group(1).strip() if title else None,
+        "ds:1" in html,
+        "consent.google" in lowered,
+        "unusual traffic" in lowered,
+        "captcha" in lowered or "recaptcha" in lowered,
+        " ".join(html[:400].split()),
+    )
+
+
 def find_flights(start: str, end: str, date: str, max_stops: int = 0, top_n: int = 5):
     """Search one-way flights from start to end on date (YYYY-MM-DD).
 
@@ -59,7 +81,13 @@ def find_flights(start: str, end: str, date: str, max_stops: int = 0, top_n: int
         currency=CURRENCY,
         language="en",
     )
-    flights = [_to_flight(r) for r in get_flights(query) if r.flights]
+    html = fetch_flights_html(query)
+    try:
+        results = parse(html)
+    except Exception:
+        _log_bad_page(html)
+        raise
+    flights = [_to_flight(r) for r in results if r.flights]
     flights = [f for f in flights if _price_value(f) != float("inf")]
     return sorted(flights, key=_price_value)[:top_n]
 
